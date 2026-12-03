@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QLabel, QSlider, QGraphicsView, QGraphicsScene,
     QGraphicsPixmapItem, QGraphicsEllipseItem, QGraphicsPolygonItem,
     QGraphicsLineItem, QFileDialog, QStatusBar, QToolBar, QAction,
-    QSizePolicy, QFrame, QGraphicsPathItem, QShortcut, QMessageBox
+    QSizePolicy, QFrame, QGraphicsPathItem, QShortcut, QMessageBox, QSpinBox
 )
 from PyQt5.QtGui import (
     QImage, QPixmap, QPen, QBrush, QColor, QPolygonF, QPainter,
@@ -715,14 +715,15 @@ class CorrectionWindow(QMainWindow):
 
     def __init__(self, images, backup_data, tif_filename, run_output_folder, data_file):
         super().__init__()
-        self._images         = images
         self._backup         = backup_data
+        self._frame_numbers  = sorted(backup_data)
+        self._images         = [images[frame_number] for frame_number in self._frame_numbers]
         self._tif_filename   = tif_filename
         self._out_folder     = run_output_folder
         self._data_file      = data_file
         self._mgr            = FrameStateManager(backup_data)
         self._frame_idx      = 0
-        self._chosen         = self._mgr.get_chosen(0)
+        self._chosen         = self._mgr.get_chosen(self._frame_numbers[0])
         self._brightness     = 1.0
         self._two_pt_anchor  = None
         self._frames_results = [None] * len(images)
@@ -871,6 +872,23 @@ class CorrectionWindow(QMainWindow):
 
         sv.addStretch()
 
+        # Delete an inclusive range of frames from the corrected outputs.
+        sv.addWidget(sep())
+        sv.addWidget(lbl("Delete frame range (inclusive)", "#ff9999", 11))
+        delete_range = QHBoxLayout()
+        self._spin_delete_start = QSpinBox()
+        self._spin_delete_end = QSpinBox()
+        for spin in (self._spin_delete_start, self._spin_delete_end):
+            spin.setRange(1, max(1, len(self._images)))
+            spin.setAlignment(Qt.AlignCenter)
+            delete_range.addWidget(spin)
+        self._spin_delete_start.setValue(1)
+        self._spin_delete_end.setValue(1)
+        delete_range.insertWidget(1, QLabel("to"))
+        sv.addLayout(delete_range)
+        self._make_btn("✖ Delete Frames", self._delete_frame_range, "#882222", parent_layout=sv)
+        sv.addWidget(sep())
+
         # save & close
         self._make_btn("💾 Save & Close  [Esc]", self._save_and_close, "#555533", parent_layout=sv, h=36)
 
@@ -933,10 +951,10 @@ class CorrectionWindow(QMainWindow):
 
     def _goto_frame(self, idx, fit=False):
         # commit current state
-        self._mgr.commit(self._frame_idx, self._chosen)
+        self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
 
         self._frame_idx = idx
-        self._chosen    = self._mgr.get_chosen(idx)
+        self._chosen    = self._mgr.get_chosen(self._frame_numbers[idx])
         self._two_pt_anchor = None
 
         # reset mode to view
@@ -949,6 +967,56 @@ class CorrectionWindow(QMainWindow):
         self._refresh_canvas(fit=fit)
         self._update_info()
         self._status(f"Frame {idx+1}/{len(self._images)}")
+
+    def _delete_frame_range(self):
+        start = self._spin_delete_start.value() - 1
+        end = self._spin_delete_end.value() - 1
+        if start > end:
+            QMessageBox.warning(
+                self, "Invalid frame range",
+                "The start frame must be less than or equal to the end frame."
+            )
+            return
+
+        count = end - start + 1
+        if count >= len(self._images):
+            QMessageBox.warning(
+                self, "Cannot delete frames",
+                "At least one frame must remain in the file."
+            )
+            return
+
+        answer = QMessageBox.question(
+            self, "Delete frames",
+            f"Delete frames {start + 1}–{end + 1} from the corrected outputs?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
+        removed_numbers = self._frame_numbers[start:end + 1]
+        for frame_number in removed_numbers:
+            del self._backup[frame_number]
+        self._images = self._images[:start] + self._images[end + 1:]
+        self._frame_numbers = self._frame_numbers[:start] + self._frame_numbers[end + 1:]
+
+        self._frame_idx = min(start, len(self._images) - 1)
+        self._chosen = self._mgr.get_chosen(self._frame_numbers[self._frame_idx])
+        self._two_pt_anchor = None
+        self._set_mode("view")
+
+        self._slider.blockSignals(True)
+        self._slider.setMaximum(len(self._images))
+        self._slider.setValue(self._frame_idx + 1)
+        self._slider.blockSignals(False)
+        for spin in (self._spin_delete_start, self._spin_delete_end):
+            spin.setMaximum(len(self._images))
+
+        self._refresh_canvas()
+        self._update_info()
+        self._status(f"Deleted {count} frame(s); {len(self._images)} remain")
 
     # ── rendering ────────────────────────────────────────────
     def _current_frame_u8(self):
@@ -964,7 +1032,7 @@ class CorrectionWindow(QMainWindow):
 
         self._canvas.draw_chosen(self._chosen, self._two_pt_anchor)
         if self._show_detected:
-            all_cells = self._backup[self._frame_idx].get("all", [])
+            all_cells = self._backup[self._frame_numbers[self._frame_idx]].get("all", [])
             chosen_set = {id(c) for c in self._chosen}
             not_chosen = [c for c in all_cells if id(c) not in chosen_set]
             self._canvas.draw_detected_outlines(not_chosen)
@@ -1046,7 +1114,7 @@ class CorrectionWindow(QMainWindow):
     def _redraw_detected(self):
         """Re-draw blue detected outlines after a direct draw_chosen call."""
         if self._show_detected:
-            all_cells = self._backup[self._frame_idx].get("all", [])
+            all_cells = self._backup[self._frame_numbers[self._frame_idx]].get("all", [])
             chosen_set = {id(c) for c in self._chosen}
             not_chosen = [c for c in all_cells if id(c) not in chosen_set]
             self._canvas.draw_detected_outlines(not_chosen)
@@ -1059,7 +1127,7 @@ class CorrectionWindow(QMainWindow):
 
     # ── undo / redo ──────────────────────────────────────────
     def _do_undo(self):
-        state = self._mgr.undo(self._frame_idx)
+        state = self._mgr.undo(self._frame_numbers[self._frame_idx])
         if state is not None:
             self._chosen = state
             self._refresh_canvas()
@@ -1069,7 +1137,7 @@ class CorrectionWindow(QMainWindow):
             self._status("Nothing to undo")
 
     def _do_redo(self):
-        state = self._mgr.redo(self._frame_idx)
+        state = self._mgr.redo(self._frame_numbers[self._frame_idx])
         if state is not None:
             self._chosen = state
             self._refresh_canvas()
@@ -1094,7 +1162,7 @@ class CorrectionWindow(QMainWindow):
         return None, float("inf")
 
     def _nearest_detected(self, x, y, max_dist=80):
-        all_cells = self._backup[self._frame_idx].get("all", [])
+        all_cells = self._backup[self._frame_numbers[self._frame_idx]].get("all", [])
         best, best_d = None, float("inf")
         for cell in all_cells:
             # also check if pixel is inside the mask
@@ -1119,9 +1187,9 @@ class CorrectionWindow(QMainWindow):
         if mode == "delete":
             idx, dist = self._nearest_chosen(x, y)
             if idx is not None:
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 del self._chosen[idx]
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 self._refresh_canvas()
                 self._update_info()
                 self._status(f"Cell deleted (dist={dist:.1f})")
@@ -1143,7 +1211,7 @@ class CorrectionWindow(QMainWindow):
             for oi, oc in enumerate(self._chosen):
                 if oi != idx:
                     forbidden = np.maximum(forbidden, oc["mask"].astype(np.uint8))
-            all_cells = self._backup[self._frame_idx].get("all", [])
+            all_cells = self._backup[self._frame_numbers[self._frame_idx]].get("all", [])
             for det in all_cells:
                 dm = det.get("mask")
                 if dm is None:
@@ -1159,14 +1227,14 @@ class CorrectionWindow(QMainWindow):
             forbidden[target_mask_u8 > 0] = 0
             smoothed = smooth_mask_by_contour(target_cell["mask"], frame, forbidden_mask=forbidden)
             if np.any(smoothed):
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 target_cell["mask"] = smoothed
                 M = cv2.moments(smoothed)
                 if M["m00"] != 0:
                     target_cell["cx"] = int(M["m10"] / M["m00"])
                     target_cell["cy"] = int(M["m01"] / M["m00"])
                 ensure_cell_metrics(target_cell, frame)
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 self._refresh_canvas()
                 self._update_info()
                 self._status("Mask smoothed")
@@ -1195,12 +1263,12 @@ class CorrectionWindow(QMainWindow):
                     for c in self._chosen
                 )
                 if not already:
-                    self._mgr.commit(self._frame_idx, self._chosen)
+                    self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                     new_cell = copy.deepcopy(det_cell)
                     ensure_cell_metrics(new_cell, frame)
                     self._chosen.append(new_cell)
                     self._chosen.sort(key=lambda c: c["cx"])
-                    self._mgr.commit(self._frame_idx, self._chosen)
+                    self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                     self._refresh_canvas()
                     self._update_info()
                     self._status(f"Detected cell added (dist={dist:.1f})")
@@ -1236,14 +1304,14 @@ class CorrectionWindow(QMainWindow):
             self._two_pt_anchor = None
             self._set_mode("view")
 
-            ref = list(self._chosen) + list(self._backup[self._frame_idx].get("all", []))
+            ref = list(self._chosen) + list(self._backup[self._frame_numbers[self._frame_idx]].get("all", []))
             new_cell = create_cell_from_two_points(frame, p1, p2, ref)
             if new_cell is not None:
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 ensure_cell_metrics(new_cell, frame)
                 self._chosen.append(new_cell)
                 self._chosen.sort(key=lambda c: c["cx"])
-                self._mgr.commit(self._frame_idx, self._chosen)
+                self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
                 self._refresh_canvas()
                 self._update_info()
                 self._status("New cell added via two-point capsule")
@@ -1276,10 +1344,10 @@ class CorrectionWindow(QMainWindow):
             "intensity": float(np.mean(frame[custom_mask > 0])) if np.any(custom_mask) else 0.0,
             "type": "custom",
         }
-        self._mgr.commit(self._frame_idx, self._chosen)
+        self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
         self._chosen.append(new_cell)
         self._chosen.sort(key=lambda c: c["cx"])
-        self._mgr.commit(self._frame_idx, self._chosen)
+        self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
         self._refresh_canvas()
         self._update_info()
         self._status("Polygon cell added")
@@ -1287,7 +1355,7 @@ class CorrectionWindow(QMainWindow):
 
     # ── save & close ─────────────────────────────────────────
     def _save_and_close(self):
-        self._mgr.commit(self._frame_idx, self._chosen)
+        self._mgr.commit(self._frame_numbers[self._frame_idx], self._chosen)
         self._status("Saving…")
         images   = self._images
         backup   = self._backup
@@ -1296,8 +1364,9 @@ class CorrectionWindow(QMainWindow):
         frames_results  = []
         frames_outputs  = []
         for fi, frame in enumerate(images):
-            chosen = backup[fi]["chosen"]
-            rendered, result = render_frame_state(fi, frame, chosen)
+            frame_number = self._frame_numbers[fi]
+            chosen = backup[frame_number]["chosen"]
+            rendered, result = render_frame_state(frame_number, frame, chosen)
             frames_results.append(result)
             frames_outputs.append(rendered)
 
