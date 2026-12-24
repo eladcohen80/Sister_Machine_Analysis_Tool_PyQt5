@@ -840,11 +840,13 @@ class CorrectionWindow(QMainWindow):
         sv.addWidget(lbl("── Edit Cell ──", "#ee9944", 12, True))
 
         self._btn_smooth = self._make_btn("〰 Smooth Mask  [S]", self._mode_smooth, "#664422")
-        self._btn_smooth.setToolTip("Click a chosen cell to smooth its contour (edge-guided)")
+        self._btn_smooth.setToolTip(
+            "Click chosen cells to smooth their contours. Click another button to stop."
+        )
         sv.addWidget(self._btn_smooth)
 
         self._btn_del = self._make_btn("✖ Delete Cell  [X]", self._mode_delete, "#882222")
-        self._btn_del.setToolTip("Click a chosen cell to remove it")
+        self._btn_del.setToolTip("Click chosen cells to remove them. Click another button to stop.")
         sv.addWidget(self._btn_del)
 
         sv.addWidget(sep())
@@ -917,6 +919,7 @@ class CorrectionWindow(QMainWindow):
             f"QPushButton:hover {{background:{color}dd;}}"
             f"QPushButton:pressed {{background:{color}99;}}"
         )
+        b.clicked.connect(lambda: self._leave_edit_mode_for_button(b))
         b.clicked.connect(slot)
         if parent_layout:
             parent_layout.addWidget(b)
@@ -1053,6 +1056,14 @@ class CorrectionWindow(QMainWindow):
     # ── mode management ──────────────────────────────────────
     _MODE_BUTTONS = {}
 
+    def _leave_edit_mode_for_button(self, button):
+        active_button = {
+            "smooth": self._btn_smooth,
+            "delete": self._btn_del,
+        }.get(self._canvas.mode)
+        if active_button is not None and button is not active_button:
+            self._set_mode("view")
+
     def _set_mode(self, mode: str, hint: str = ""):
         self._canvas.set_mode(mode)
         self._lbl_hint.setText(hint)
@@ -1094,10 +1105,10 @@ class CorrectionWindow(QMainWindow):
         self._status("Polygon mode: place vertices, right-click to close")
 
     def _mode_smooth(self):
-        self._set_mode("smooth", "Click a chosen cell to smooth its mask")
+        self._set_mode("smooth", "Click cells to smooth. Click another button to stop.")
 
     def _mode_delete(self):
-        self._set_mode("delete", "Click a chosen cell to remove it")
+        self._set_mode("delete", "Click cells to delete. Click another button to stop.")
 
     # ── brightness ───────────────────────────────────────────
     def _brightness_up(self):
@@ -1195,7 +1206,6 @@ class CorrectionWindow(QMainWindow):
                 self._status(f"Cell deleted (dist={dist:.1f})")
             else:
                 self._status("No nearby chosen cell to delete")
-            self._set_mode("view")
             return
 
         # ── SMOOTH ──────────────────────────────────────────
@@ -1203,7 +1213,6 @@ class CorrectionWindow(QMainWindow):
             idx, dist = self._nearest_chosen(x, y)
             if idx is None:
                 self._status("No nearby chosen cell to smooth")
-                self._set_mode("view")
                 return
             target_cell = self._chosen[idx]
             target_mask_u8 = target_cell["mask"].astype(np.uint8)
@@ -1240,7 +1249,6 @@ class CorrectionWindow(QMainWindow):
                 self._status("Mask smoothed")
             else:
                 self._status("Smoothing failed: empty result")
-            self._set_mode("view")
             return
 
         # ── CLICK_ADD ────────────────────────────────────────

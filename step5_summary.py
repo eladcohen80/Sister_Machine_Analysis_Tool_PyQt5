@@ -1,4 +1,5 @@
 import os
+import numpy as np
 import pandas as pd
 
 PARAMETERS = ["X0", "Xf", "Alpha", "Tau_Min", "F_ratio", "Phi", "Delta", "R"]
@@ -9,6 +10,17 @@ def _series_to_row(section_name, file_name, values):
     for col in PARAMETERS:
         row[col] = values.get(col, float("nan"))
     return row
+
+
+def weighted_var(values, weights):
+    """מחשב שונות ממושקלת (ddof=0) כדי שסכום הרכיבים יהיה שווה בדיוק לשונות הכוללת."""
+    valid = ~np.isnan(values) & ~np.isnan(weights) & (weights > 0)
+    if not np.any(valid):
+        return float("nan")
+    v = values[valid]
+    w = weights[valid]
+    mean = np.average(v, weights=w)
+    return float(np.average((v - mean) ** 2, weights=w))
 
 
 def process_cycles_summary(folder_path):
@@ -24,8 +36,11 @@ def process_cycles_summary(folder_path):
         raise ValueError("No _cycles.csv.csv files were found in the selected folder")
 
     all_cycle_values = []
-    per_file_global = []
-    per_file_side_minus_global = []
+    all_delta_x = []
+    pair_means_list = []
+    pair_weights_list = []
+    within_pair_diffs_list = []
+    within_pair_weights_list = []
 
     for filename in cycle_files:
         file_path = os.path.join(folder_path, filename)
@@ -37,51 +52,83 @@ def process_cycles_summary(folder_path):
             continue
 
         side_norm = df["Side"].astype(str).str.strip().str.lower()
-
         cycle_df = df[side_norm.isin(["left", "right"])].copy()
-        if not cycle_df.empty:
-            for col in PARAMETERS:
-                cycle_df[col] = pd.to_numeric(cycle_df[col], errors="coerce")
-            all_cycle_values.append(cycle_df[PARAMETERS])
 
-        summary_df = df[side_norm == "summary"].copy()
-        if summary_df.empty:
-            print(f"Skipping {filename}: no SUMMARY rows from step3")
+        if cycle_df.empty:
+            print(f"Skipping {filename}: no Left/Right cycle rows found")
             continue
-
-        summary_cycle_norm = summary_df["Cycle"].astype(str).str.strip()
 
         for col in PARAMETERS:
-            summary_df[col] = pd.to_numeric(summary_df[col], errors="coerce")
+            cycle_df[col] = pd.to_numeric(cycle_df[col], errors="coerce")
 
-        grand_mean_row = summary_df[summary_cycle_norm == "Grand_Mean"]
-        left_minus_row = summary_df[summary_cycle_norm == "Left_Minus_Grand"]
-        right_minus_row = summary_df[summary_cycle_norm == "Right_Minus_Grand"]
+        all_cycle_values.append(cycle_df[PARAMETERS])
 
-        if grand_mean_row.empty or left_minus_row.empty or right_minus_row.empty:
-            print(f"Skipping {filename}: missing one or more required SUMMARY rows")
-            continue
+        # חישוב ממוצע הזוג (כלל המחזורים בקובץ)
+        pair_mean = cycle_df[PARAMETERS].mean()
+        pair_count = cycle_df[PARAMETERS].count()
+        pair_means_list.append(pair_mean)
+        pair_weights_list.append(pair_count)
 
-        per_file_global.append(grand_mean_row.iloc[0][PARAMETERS])
-        per_file_side_minus_global.append(left_minus_row.iloc[0][PARAMETERS])
-        per_file_side_minus_global.append(right_minus_row.iloc[0][PARAMETERS])
+        # חישוב עבור כל צד בנפרד (Left / Right)
+        for side in ["left", "right"]:
+            side_cycles = cycle_df[side_norm[cycle_df.index] == side][PARAMETERS]
+            if side_cycles.empty:
+                continue
 
-    if not per_file_global:
-        raise ValueError("No valid SUMMARY rows were found in _cycles.csv.csv files")
+            side_mean = side_cycles.mean()
+            side_count = side_cycles.count()
 
-    if all_cycle_values:
-        all_values_df = pd.concat(all_cycle_values, ignore_index=True)
-        variance_all_values = all_values_df[PARAMETERS].var(ddof=1)
-    else:
-        variance_all_values = pd.Series({col: float("nan") for col in PARAMETERS})
+            # 1. הפרש ממוצע התא מממוצע הזוג (Delta_x)
+            within_pair_diffs_list.append(side_mean - pair_mean)
+            within_pair_weights_list.append(side_count)
 
-    variance_file_mean_global = pd.DataFrame(per_file_global)[PARAMETERS].var(ddof=1)
-    variance_file_side_minus_global = pd.DataFrame(per_file_side_minus_global)[PARAMETERS].var(ddof=1)
+            # 2. תנודות רגעיות של כל מחזור סביב ממוצע התא (delta_x)
+            delta_x_df = side_cycles - side_mean
+            all_delta_x.append(delta_x_df)
+
+    if not all_cycle_values:
+        raise ValueError("No valid cycle data found in _cycles.csv.csv files")
+
+    all_values_df = pd.concat(all_cycle_values, ignore_index=True)
+    all_delta_x_df = pd.concat(all_delta_x, ignore_index=True)
+    pair_means_df = pd.DataFrame(pair_means_list)
+    pair_weights_df = pd.DataFrame(pair_weights_list)
+    within_diffs_df = pd.DataFrame(within_pair_diffs_list)
+    within_weights_df = pd.DataFrame(within_pair_weights_list)
+
+    # חישוב 4 השונויות (ddof=0 להתאמה מתמטית מלאה)
+    var_total = all_values_df[PARAMETERS].var(ddof=0)
+    var_delta_x = all_delta_x_df[PARAMETERS].var(ddof=0)
+
+    var_between_pairs = pd.Series(
+        {
+            col: weighted_var(pair_means_df[col].values, pair_weights_df[col].values)
+            for col in PARAMETERS
+        }
+    )
+
+    var_within_pairs = pd.Series(
+        {
+            col: weighted_var(within_diffs_df[col].values, within_weights_df[col].values)
+            for col in PARAMETERS
+        }
+    )
+
+    # בדיקת סכום הרכיבים וחישוב אחוזים
+    var_sum_check = var_between_pairs + var_within_pairs + var_delta_x
+    pct_between_pairs = (var_between_pairs / var_total) * 100
+    pct_within_pairs = (var_within_pairs / var_total) * 100
+    pct_delta_x = (var_delta_x / var_total) * 100
 
     summary_rows = [
-        _series_to_row("1_Variance_All_Values", "ALL_FILES", variance_all_values),
-        _series_to_row("7_Variance_Of_File_Global_Mean", "ALL_FILES", variance_file_mean_global),
-        _series_to_row("8_Variance_Of_Side_Minus_Global", "ALL_FILES", variance_file_side_minus_global),
+        _series_to_row("1_Total_Variance_Sigma2_X", "ALL_FILES", var_total),
+        _series_to_row("2_Var_Between_Pairs_Sigma2_MeanX", "ALL_FILES", var_between_pairs),
+        _series_to_row("3_Var_Within_Pairs_Sigma2_DeltaX", "ALL_FILES", var_within_pairs),
+        _series_to_row("4_Var_Cycle_Fluctuations_Sigma2_deltaX", "ALL_FILES", var_delta_x),
+        _series_to_row("5_Sum_Of_Components_Check", "ALL_FILES", var_sum_check),
+        _series_to_row("6_Pct_Between_Pairs (%)", "ALL_FILES", pct_between_pairs),
+        _series_to_row("7_Pct_Within_Pairs (%)", "ALL_FILES", pct_within_pairs),
+        _series_to_row("8_Pct_Cycle_Fluctuations (%)", "ALL_FILES", pct_delta_x),
     ]
 
     final_df = pd.DataFrame(summary_rows)
