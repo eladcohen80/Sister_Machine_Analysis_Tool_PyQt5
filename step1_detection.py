@@ -53,6 +53,8 @@ CONFIG = {
     #   "percentile_stack" - one linear mapping for the whole movie, from percentiles
     #                        computed over all its frames; same scaling for every frame
     "preprocessing": "gamma",
+    # Path to a fine-tuned Cellpose model (train_cellpose.py). None = the built-in model.
+    "custom_model_path": None,
     "stack_percentile_low": 1.0,
     "stack_percentile_high": 99.8,
     "stack_percentile_max_frames": 50,
@@ -73,6 +75,14 @@ def create_segmentation_model():
             "Cellpose is not installed or failed to import. "
             "Install dependencies and retry."
         )
+
+    custom = CONFIG.get("custom_model_path")
+    if custom:
+        if not os.path.exists(custom):
+            raise RuntimeError(f"custom_model_path not found: {custom}")
+        model = cellpose_models.CellposeModel(gpu=use_gpu, pretrained_model=custom)
+        print(f"Using fine-tuned Cellpose model: {custom}")
+        return model, "cellpose"
 
     model = cellpose_models.CellposeModel(gpu=use_gpu, model_type="cyto")
 
