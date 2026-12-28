@@ -47,6 +47,15 @@ CONFIG = {
     "temporal_width_adjust_max_iters": 6,
     "continuation_max_gap_px": 25,
     "segmentation_backend": "cellpose",
+    # How each frame is prepared for Cellpose (affects only the masks, never the
+    # measured intensities, which are always read from the raw TIF pixels):
+    #   "gamma"            - original behaviour: per-frame min-max to 8 bit, then gamma
+    #   "percentile_stack" - one linear mapping for the whole movie, from percentiles
+    #                        computed over all its frames; same scaling for every frame
+    "preprocessing": "gamma",
+    "stack_percentile_low": 1.0,
+    "stack_percentile_high": 99.8,
+    "stack_percentile_max_frames": 50,
 }
 
 def create_segmentation_model():
@@ -70,7 +79,7 @@ def create_segmentation_model():
     print("Using Cellpose backend (cyto)")
     return model, "cellpose"
 
-def run_segmentation_eval(model, backend, enhanced_frame):
+def run_segmentation_eval(model, backend, enhanced_frame, normalize=True):
     if backend != "cellpose":
         raise RuntimeError("Invalid backend: only cellpose is allowed.")
     
@@ -85,6 +94,9 @@ def run_segmentation_eval(model, backend, enhanced_frame):
         "channels": [0, 0],
         "cellprob_threshold": CONFIG["cellprob_threshold"],
         "flow_threshold": CONFIG["flow_threshold"],
+        # False when the frame was already scaled for the whole movie, so that
+        # Cellpose does not re-scale every frame on its own
+        "normalize": normalize,
     }
 
     masks, _, _ = model.eval(enhanced_frame, **eval_kwargs)
@@ -97,6 +109,30 @@ def adjust_gamma(image, gamma=None):
     inv_gamma = 1.0 / gamma
     table = np.array([((i / 255.0) ** inv_gamma) * 255 for i in np.arange(256)]).astype("uint8")
     return cv2.LUT(image, table)
+
+def compute_stack_range(images):
+    """One (low, high) intensity range for the whole movie, from percentiles
+    over up to stack_percentile_max_frames evenly spaced frames."""
+    n = len(images)
+    k = max(1, min(n, int(CONFIG["stack_percentile_max_frames"])))
+    idx = np.unique(np.linspace(0, n - 1, k).astype(int))
+    sample = np.concatenate([np.asarray(images[i], dtype=np.float32).ravel() for i in idx])
+    low, high = np.percentile(sample, [CONFIG["stack_percentile_low"], CONFIG["stack_percentile_high"]])
+    if high <= low:
+        high = low + 1.0
+    return float(low), float(high)
+
+
+def prepare_frame_for_segmentation(frame, stack_range=None):
+    """Returns (image for Cellpose, whether Cellpose should normalize it itself)."""
+    if CONFIG.get("preprocessing", "gamma") == "percentile_stack":
+        if stack_range is None:
+            raise ValueError("percentile_stack preprocessing needs the movie's stack_range")
+        low, high = stack_range
+        scaled = (np.asarray(frame, dtype=np.float32) - low) / (high - low)
+        return np.clip(scaled, 0.0, 1.0), False
+    return adjust_gamma(frame, gamma=CONFIG["gamma"]), True
+
 
 def get_cell_metrics(mask):
     """מחשבת את כל המטריקות הנדרשות עבור התא מתוך המסכה שלו."""
@@ -685,6 +721,7 @@ def process_folder_automation(input_folder, output_folder, callback=None):
         prev_width_by_side = {}
         
         total_frames = len(images) # סה"כ פריימים בקובץ הנוכחי
+        stack_range = compute_stack_range(images) if CONFIG.get("preprocessing") == "percentile_stack" else None
         
         for frame_idx, frame in enumerate(images):
             # --- דיווח לממשק (הוסף זאת לפני הלוגיקה של העיבוד) ---
@@ -692,8 +729,8 @@ def process_folder_automation(input_folder, output_folder, callback=None):
                 status_msg = f"File {file_idx + 1}/{total_files} ({filename}) | Frame {frame_idx + 1}/{total_frames}"
                 callback(status_msg)
             
-            enhanced = adjust_gamma(frame, gamma=CONFIG["gamma"])
-            masks = run_segmentation_eval(model, backend, enhanced)
+            enhanced, cp_normalize = prepare_frame_for_segmentation(frame, stack_range)
+            masks = run_segmentation_eval(model, backend, enhanced, normalize=cp_normalize)
             
             all_detected_cells = extract_cells(masks, frame)
             
