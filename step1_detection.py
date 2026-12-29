@@ -22,7 +22,14 @@ CONFIG = {
     "gamma": 0.6,
     "min_cell_area": 150,
     "cellprob_threshold": 0.0,
-    "flow_threshold": 0.4,
+    # Cellpose deletes masks whose flow error is above this. At 0.4 it deleted clearly
+    # visible (bright) top cells; 0.8 recovered most of them without changing other masks.
+    "flow_threshold": 0.8,
+    # Second Cellpose pass on the frame without gamma darkening, to find dim cells the
+    # gamma image hides. Only cells that do not overlap a first-pass cell are added, so
+    # first-pass masks are never changed. Doubles the segmentation time.
+    "rescue_pass": True,
+    "rescue_max_overlap": 0.2,
     "contour_thickness": 1,
     "boundary_max_expand_px": 5,
     "boundary_max_shrink_px": 3,
@@ -601,6 +608,30 @@ def extract_cells(masks, frame):
         })
     return cells
 
+def detect_cells(model, backend, frame, stack_range=None):
+    """All cells of one frame: the main Cellpose pass, plus (if rescue_pass) cells found
+    only on the frame without gamma, where they do not overlap a main-pass cell."""
+    enhanced, cp_normalize = prepare_frame_for_segmentation(frame, stack_range)
+    cells = extract_cells(run_segmentation_eval(model, backend, enhanced, normalize=cp_normalize), frame)
+    if not CONFIG.get("rescue_pass"):
+        return cells
+    plain = cv2.normalize(frame, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+    taken = np.zeros(frame.shape[:2], dtype=bool)
+    for c in cells:
+        taken |= c["mask"] > 0
+    max_overlap = float(CONFIG["rescue_max_overlap"])
+    next_id = max([c["id"] for c in cells] or [0]) + 1
+    for c in extract_cells(run_segmentation_eval(model, backend, plain, normalize=True), frame):
+        m = c["mask"] > 0
+        if np.count_nonzero(m & taken) > max_overlap * np.count_nonzero(m):
+            continue
+        c["id"] = next_id
+        next_id += 1
+        cells.append(c)
+        taken |= m
+    return cells
+
+
 def pick_two_top_cells_logic(all_cells):
     """
     מנגנון גלובלי: מחלק את כל התאים הנוכחיים בפריים לשמאל וימין,
@@ -739,10 +770,7 @@ def process_folder_automation(input_folder, output_folder, callback=None):
                 status_msg = f"File {file_idx + 1}/{total_files} ({filename}) | Frame {frame_idx + 1}/{total_frames}"
                 callback(status_msg)
             
-            enhanced, cp_normalize = prepare_frame_for_segmentation(frame, stack_range)
-            masks = run_segmentation_eval(model, backend, enhanced, normalize=cp_normalize)
-            
-            all_detected_cells = extract_cells(masks, frame)
+            all_detected_cells = detect_cells(model, backend, frame, stack_range)
             
             if frame_idx == 0:
                 chosen = pick_two_top_cells_logic(all_detected_cells)
